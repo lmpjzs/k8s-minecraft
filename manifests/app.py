@@ -59,7 +59,9 @@ h2{margin:0 0 10px;font-size:16px} .mut{color:var(--mut);font-size:13px}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 input,select,textarea,button{background:#0d1218;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
 button{background:#1f6f4a;border:0;cursor:pointer;font-weight:600}
-button.bad{background:#7a2d2d} .flash{background:#2a3a18;padding:8px 12px;border-radius:8px}
+button.bad{background:#7a2d2d} button:disabled{opacity:.45;cursor:default}
+.badge{background:#1f6f4a;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700}
+.flash{background:#2a3a18;padding:8px 12px;border-radius:8px}
 table{width:100%;border-collapse:collapse} td,th{text-align:left;padding:6px 4px;border-bottom:1px solid var(--line);font-size:13px}
 pre{white-space:pre-wrap;background:#0d1218;padding:10px;border-radius:8px;max-height:240px;overflow:auto}
 </style>
@@ -98,16 +100,22 @@ pre{white-space:pre-wrap;background:#0d1218;padding:10px;border-radius:8px;max-h
 </section>
 <section class="card">
   <h2>Mundos</h2>
-  <p class="mut">ativo: {{ level }}</p>
+  <p class="mut">Só um mundo ativo. Criar/importar só entra na lista — o servidor só troca quando você clica Ativar.</p>
   <table>
-    <tr><th>pasta</th><th>tamanho</th><th></th></tr>
+    <tr><th>mundo</th><th>tamanho</th><th>estado</th><th></th></tr>
     {% for w in worlds %}
     <tr>
-      <td>{{ w.name }}</td><td>{{ w.size }}</td>
+      <td><strong>{{ w.name }}</strong></td>
+      <td>{{ w.size }}</td>
+      <td>{% if w.active %}<span class="badge">ATIVO</span>{% else %}<span class="mut">inativo</span>{% endif %}</td>
       <td>
         <form method="post" action="{{ url_for('world_act') }}" class="row">
           <input type="hidden" name="world" value="{{ w.name }}">
-          <button name="action" value="activate">ativar</button>
+          {% if w.active %}
+          <button disabled>ativo</button>
+          {% else %}
+          <button name="action" value="activate">Ativar</button>
+          {% endif %}
           <button name="action" value="backup">bkp</button>
         </form>
       </td>
@@ -115,15 +123,14 @@ pre{white-space:pre-wrap;background:#0d1218;padding:10px;border-radius:8px;max-h
     {% endfor %}
   </table>
   <form method="post" action="{{ url_for('world_new') }}" class="row" style="margin-top:10px">
-    <input name="name" placeholder="nome-do-mundo">
-    <button>Criar (gera no próximo start)</button>
+    <input name="name" placeholder="nome-do-mundo" required>
+    <button>Criar mundo</button>
   </form>
   <form method="post" action="{{ url_for('world_import') }}" enctype="multipart/form-data" class="row" style="margin-top:8px">
-    <input name="name" placeholder="nome ao importar">
+    <input name="name" placeholder="nome ao importar" required>
     <input type="file" name="file" accept=".zip,.tgz,.tar.gz">
-    <button>Importar zip/tgz</button>
+    <button>Importar zip/tgz (lista, não ativa)</button>
   </form>
-  <p class="mut">Ativar/criar/importar faz stop→troca level-name→start. Mundo atual já foi bkp em disco do host.</p>
 </section>
 <section class="card">
   <h2>Backups em /data/backups</h2>
@@ -289,13 +296,61 @@ def dir_size(p: Path) -> str:
     return f"{total/1024/1024:.1f} MiB"
 
 
+SKIP_DIRS = {
+    "backups",
+    "logs",
+    "crash-reports",
+    "libraries",
+    "versions",
+    "mods",
+    "config",
+    "cache",
+    ".cache",
+    "lost+found",
+    "datapacks",
+    "defaultconfigs",
+}
+MARKER = ".l7-world"
+
+
+def _is_world_dir(p: Path) -> bool:
+    if not p.is_dir() or p.name.startswith(".") or p.name in SKIP_DIRS:
+        return False
+    if (p / "level.dat").exists() or (p / MARKER).exists():
+        return True
+    return False
+
+
+def mark_world(p: Path):
+    p.mkdir(parents=True, exist_ok=True)
+    (p / MARKER).write_text("world\n")
+
+
 def list_worlds():
     out = []
-    if not DATA.exists():
-        return out
-    for p in sorted(DATA.iterdir()):
-        if p.is_dir() and (p / "level.dat").exists():
-            out.append({"name": p.name, "size": dir_size(p)})
+    active = level_name()
+    seen = set()
+    if DATA.exists():
+        for p in sorted(DATA.iterdir()):
+            if not _is_world_dir(p):
+                continue
+            if not (p / MARKER).exists() and (p / "level.dat").exists():
+                mark_world(p)
+            seen.add(p.name)
+            out.append(
+                {
+                    "name": p.name,
+                    "size": dir_size(p),
+                    "active": p.name == active,
+                }
+            )
+    if active not in seen:
+        dest = DATA / active
+        mark_world(dest)
+        out.insert(
+            0,
+            {"name": active, "size": dir_size(dest), "active": True},
+        )
     return out
 
 
@@ -471,7 +526,7 @@ def world_act():
         scale(0)
         set_level(name)
         scale(1)
-        session["msg"] = f"level={name}; subindo"
+        session["msg"] = f"ativo={name}; os outros ficam na lista, inativos"
     return redirect(url_for("index"))
 
 
@@ -483,15 +538,14 @@ def world_new():
         session["msg"] = "nome inválido"
         return redirect(url_for("index"))
     dest = DATA / name
-    dest.mkdir(parents=True, exist_ok=True)
-    try:
-        rcon("save-all flush")
-    except Exception:
-        pass
-    scale(0)
-    set_level(name)
-    scale(1)
-    session["msg"] = f"criado/ativado {name} (vanilla gera se vazio)"
+    if dest.exists() and not dest.is_dir():
+        session["msg"] = "nome conflita com arquivo"
+        return redirect(url_for("index"))
+    if dest.exists() and ((dest / "level.dat").exists() or (dest / MARKER).exists()):
+        session["msg"] = f"{name} já está na lista"
+        return redirect(url_for("index"))
+    mark_world(dest)
+    session["msg"] = f"{name} criado (inativo). Use Ativar para ligar só esse."
     return redirect(url_for("index"))
 
 
@@ -514,11 +568,6 @@ def world_import():
     fname = f.filename.lower()
     path = tmp / f.filename
     f.save(path)
-    try:
-        rcon("save-all flush")
-    except Exception:
-        pass
-    scale(0)
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir()
@@ -528,9 +577,10 @@ def world_import():
     else:
         with tarfile.open(path) as t:
             t.extractall(dest)
-    # flatten if zip contained a single world folder
     kids = [p for p in dest.iterdir() if p.name != f.filename]
-    if len(kids) == 1 and kids[0].is_dir() and (kids[0] / "level.dat").exists():
+    if len(kids) == 1 and kids[0].is_dir() and (
+        (kids[0] / "level.dat").exists() or (kids[0] / MARKER).exists()
+    ):
         inner = kids[0]
         for item in inner.iterdir():
             shutil.move(str(item), dest / item.name)
@@ -538,9 +588,8 @@ def world_import():
     if path.exists():
         path.unlink()
     shutil.rmtree(tmp, ignore_errors=True)
-    set_level(name)
-    scale(1)
-    session["msg"] = f"importado {name}"
+    mark_world(dest)
+    session["msg"] = f"{name} importado (inativo). Ative na lista."
     return redirect(url_for("index"))
 
 
