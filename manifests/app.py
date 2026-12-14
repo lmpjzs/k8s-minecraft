@@ -321,9 +321,29 @@ def _is_world_dir(p: Path) -> bool:
     return False
 
 
+MC_UID = int(os.environ.get("MC_UID", "1000"))
+MC_GID = int(os.environ.get("MC_GID", "1000"))
+
+
+def chown_mc(path: Path):
+    try:
+        os.chown(path, MC_UID, MC_GID)
+        if path.is_dir():
+            for root, dirs, files in os.walk(path):
+                os.chown(root, MC_UID, MC_GID)
+                for name in dirs + files:
+                    try:
+                        os.chown(str(Path(root) / name), MC_UID, MC_GID)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+
 def mark_world(p: Path):
     p.mkdir(parents=True, exist_ok=True)
     (p / MARKER).write_text("world\n")
+    chown_mc(p)
 
 
 def list_worlds():
