@@ -20,6 +20,7 @@ from urllib.error import HTTPError, URLError
 from flask import (
     Flask,
     flash,
+    jsonify,
     redirect,
     render_template_string,
     request,
@@ -39,7 +40,9 @@ SA = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET") or secrets.token_hex(16)
-app.config["MAX_CONTENT_LENGTH"] = 512 * 1024 * 1024
+# mundos zip ~1Gi+; 413 era o teto antigo de 512MiB
+app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024 * 1024
+app.config["MAX_FORM_MEMORY_SIZE"] = 2 * 1024 * 1024
 
 SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
@@ -64,6 +67,8 @@ button.bad{background:#7a2d2d} button:disabled{opacity:.45;cursor:default}
 .flash{background:#2a3a18;padding:8px 12px;border-radius:8px}
 table{width:100%;border-collapse:collapse} td,th{text-align:left;padding:6px 4px;border-bottom:1px solid var(--line);font-size:13px}
 pre{white-space:pre-wrap;background:#0d1218;padding:10px;border-radius:8px;max-height:240px;overflow:auto}
+progress{width:100%;height:14px;accent-color:#3dd68c}
+#import-status{min-height:1.2em}
 </style>
 <header>
   <strong>Minecraft · L7</strong>
@@ -126,12 +131,67 @@ pre{white-space:pre-wrap;background:#0d1218;padding:10px;border-radius:8px;max-h
     <input name="name" placeholder="nome-do-mundo" required>
     <button>Criar mundo</button>
   </form>
-  <form method="post" action="{{ url_for('world_import') }}" enctype="multipart/form-data" class="row" style="margin-top:8px">
+  <form id="import-form" method="post" action="{{ url_for('world_import') }}" enctype="multipart/form-data" class="row" style="margin-top:8px">
     <input name="name" placeholder="nome ao importar" required>
-    <input type="file" name="file" accept=".zip,.tgz,.tar.gz">
-    <button>Importar zip/tgz (lista, não ativa)</button>
+    <input type="file" name="file" accept=".zip,.tgz,.tar.gz" required>
+    <button id="import-btn" type="submit">Importar zip/tgz (lista, não ativa)</button>
   </form>
+  <div style="margin-top:10px">
+    <progress id="import-bar" max="100" value="0" aria-label="upload do mundo"></progress>
+    <p id="import-status" class="mut">Arquivo até ~8 GiB. A barra mede o upload; depois extrai no disco.</p>
+  </div>
 </section>
+<script>
+(function(){
+  const form = document.getElementById('import-form');
+  if (!form) return;
+  const bar = document.getElementById('import-bar');
+  const st = document.getElementById('import-status');
+  const btn = document.getElementById('import-btn');
+  form.addEventListener('submit', function(ev){
+    ev.preventDefault();
+    const fd = new FormData(form);
+    const file = fd.get('file');
+    if (!file || !file.size) { st.textContent = 'escolha um arquivo'; return; }
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', form.action);
+    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+    xhr.setRequestHeader('Accept', 'application/json');
+    btn.disabled = true;
+    bar.value = 0;
+    const total = file.size;
+    const fmt = n => n > 1073741824 ? (n/1073741824).toFixed(2)+' GiB' : (n/1048576).toFixed(1)+' MiB';
+    st.textContent = 'enviando 0 / ' + fmt(total);
+    xhr.upload.onprogress = function(e){
+      const loaded = e.lengthComputable ? e.loaded : 0;
+      const max = e.lengthComputable ? e.total : total;
+      bar.max = 100;
+      bar.value = max ? Math.min(100, Math.round(loaded * 100 / max)) : 0;
+      st.textContent = 'enviando ' + fmt(loaded) + ' / ' + fmt(max) + ' (' + bar.value + '%)';
+    };
+    xhr.onload = function(){
+      btn.disabled = false;
+      let msg = xhr.responseText || ('HTTP ' + xhr.status);
+      try {
+        const j = JSON.parse(xhr.responseText);
+        msg = j.msg || msg;
+        if (j.ok) { bar.value = 100; st.textContent = msg; location.reload(); return; }
+      } catch (e) {}
+      if (xhr.status === 413) msg = 'arquivo maior que o teto do servidor (8 GiB)';
+      st.textContent = 'falhou (' + xhr.status + '): ' + msg.slice(0, 240);
+    };
+    xhr.onerror = function(){
+      btn.disabled = false;
+      st.textContent = 'rede falhou no meio do upload';
+    };
+    xhr.onreadystatechange = function(){
+      if (xhr.readyState === 4) return;
+      if (xhr.readyState >= 2 && bar.value >= 99) st.textContent = 'upload ok, extraindo no disco…';
+    };
+    xhr.send(fd);
+  });
+})();
+</script>
 <section class="card">
   <h2>Backups em /data/backups</h2>
   <table>
@@ -169,6 +229,29 @@ pre{white-space:pre-wrap;background:#0d1218;padding:10px;border-radius:8px;max-h
 {% endif %}
 </main>
 """
+
+
+def wants_json() -> bool:
+    if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+        return True
+    acc = request.headers.get("Accept", "")
+    return "application/json" in acc and "text/html" not in acc
+
+
+def import_reply(ok: bool, msg: str, code: int = 200):
+    if wants_json():
+        return jsonify(ok=ok, msg=msg), (200 if ok else code)
+    session["msg"] = msg
+    return redirect(url_for("index"))
+
+
+@app.errorhandler(413)
+def too_large(_e):
+    msg = "arquivo grande demais (teto 8 GiB)"
+    if wants_json():
+        return jsonify(ok=False, msg=msg), 413
+    session["msg"] = msg
+    return redirect(url_for("index")), 413
 
 
 def flashes():
@@ -574,43 +657,47 @@ def world_new():
 def world_import():
     name = request.form.get("name", "").strip()
     if not SAFE_NAME.match(name):
-        session["msg"] = "nome inválido"
-        return redirect(url_for("index"))
+        return import_reply(False, "nome inválido", 400)
     f = request.files.get("file")
     if not f or not f.filename:
-        session["msg"] = "arquivo ausente"
-        return redirect(url_for("index"))
+        return import_reply(False, "arquivo ausente", 400)
     dest = DATA / name
     tmp = DATA / f".import-{name}"
     if tmp.exists():
         shutil.rmtree(tmp)
     tmp.mkdir()
-    fname = f.filename.lower()
-    path = tmp / f.filename
-    f.save(path)
-    if dest.exists():
-        shutil.rmtree(dest)
-    dest.mkdir()
-    if fname.endswith(".zip"):
-        with zipfile.ZipFile(path) as z:
-            z.extractall(dest)
-    else:
-        with tarfile.open(path) as t:
-            t.extractall(dest)
-    kids = [p for p in dest.iterdir() if p.name != f.filename]
-    if len(kids) == 1 and kids[0].is_dir() and (
-        (kids[0] / "level.dat").exists() or (kids[0] / MARKER).exists()
-    ):
-        inner = kids[0]
-        for item in inner.iterdir():
-            shutil.move(str(item), dest / item.name)
-        inner.rmdir()
-    if path.exists():
-        path.unlink()
-    shutil.rmtree(tmp, ignore_errors=True)
-    mark_world(dest)
-    session["msg"] = f"{name} importado (inativo). Ative na lista."
-    return redirect(url_for("index"))
+    chown_mc(tmp)
+    fname = Path(f.filename).name.lower()
+    safe_fn = re.sub(r"[^A-Za-z0-9._-]", "_", fname) or "world.bin"
+    path = tmp / safe_fn
+    try:
+        f.save(path)
+        chown_mc(path)
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.mkdir()
+        if fname.endswith(".zip"):
+            with zipfile.ZipFile(path) as z:
+                z.extractall(dest)
+        else:
+            with tarfile.open(path) as t:
+                t.extractall(dest, filter="data")
+        kids = [p for p in dest.iterdir() if p.name != safe_fn]
+        if len(kids) == 1 and kids[0].is_dir() and (
+            (kids[0] / "level.dat").exists() or (kids[0] / MARKER).exists()
+        ):
+            inner = kids[0]
+            for item in inner.iterdir():
+                shutil.move(str(item), dest / item.name)
+            inner.rmdir()
+        if path.exists():
+            path.unlink()
+        shutil.rmtree(tmp, ignore_errors=True)
+        mark_world(dest)
+        return import_reply(True, f"{name} importado (inativo). Ative na lista.")
+    except Exception as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        return import_reply(False, f"import falhou: {e}", 500)
 
 
 @app.post("/backup")
@@ -676,4 +763,8 @@ def user_act():
 
 if __name__ == "__main__":
     BACKUPS.mkdir(parents=True, exist_ok=True)
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8080")))
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", "8080")),
+        threaded=True,
+    )
