@@ -436,7 +436,7 @@ def power():
     return redirect(url_for("index"))
 
 
-@app.post("/rcon")
+@app.post("/rcon", endpoint="rcon")
 @login_required
 def rcon_cmd():
     session["rcon_out"] = rcon(request.form.get("cmd", "list"))
