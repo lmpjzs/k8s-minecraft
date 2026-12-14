@@ -9,6 +9,33 @@ spec:
     requests:
       storage: 5Gi
 ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: minecraft-admin
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: minecraft-admin
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["minecraft"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: minecraft-admin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: minecraft-admin
+subjects:
+  - kind: ServiceAccount
+    name: minecraft-admin
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -28,6 +55,9 @@ spec:
         image: itzg/minecraft-server:latest
         ports:
         - containerPort: 25565
+          name: game
+        - containerPort: 25575
+          name: rcon
         env:
         - name: EULA
           value: "TRUE"
@@ -39,6 +69,8 @@ spec:
           value: "FALSE"
         - name: ONLINE_MODE
           value: "FALSE"
+        - name: ENABLE_RCON
+          value: "TRUE"
         volumeMounts:
         - name: data
           mountPath: /data
@@ -47,15 +79,115 @@ spec:
         persistentVolumeClaim:
           claimName: minecraft-data
 ---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: minecraft-admin
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: minecraft-admin
+  template:
+    metadata:
+      labels:
+        app: minecraft-admin
+    spec:
+      serviceAccountName: minecraft-admin
+      containers:
+      - name: admin
+        image: python:3.12-slim-bookworm
+        command: ["sh", "-c"]
+        args:
+          - pip install --no-cache-dir flask==3.1.0 && exec python /app/app.py
+        ports:
+        - containerPort: 8080
+          name: http
+        env:
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: MC_DEPLOYMENT
+          value: minecraft
+        - name: RCON_HOST
+          value: minecraft-rcon
+        - name: RCON_PORT
+          value: "25575"
+        - name: MC_DATA
+          value: /data
+        - name: ADMIN_USER
+          valueFrom:
+            secretKeyRef:
+              name: minecraft-admin
+              key: admin-user
+        - name: ADMIN_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: minecraft-admin
+              key: admin-password
+        - name: FLASK_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: minecraft-admin
+              key: flask-secret
+        volumeMounts:
+        - name: data
+          mountPath: /data
+        - name: app
+          mountPath: /app
+          readOnly: true
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: minecraft-data
+      - name: app
+        configMap:
+          name: minecraft-admin
+---
 apiVersion: v1
 kind: Service
 metadata:
   name: minecraft
+  annotations:
+    metallb.universe.tf/allow-shared-ip: minecraft
 spec:
   type: LoadBalancer
+  loadBalancerIP: 192.168.1.214
   ports:
-  - port: 25565
-    targetPort: 25565
-    protocol: TCP
+    - name: game
+      port: 25565
+      targetPort: 25565
+      protocol: TCP
+  selector:
+    app: minecraft
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minecraft-admin
+  annotations:
+    metallb.universe.tf/allow-shared-ip: minecraft
+spec:
+  type: LoadBalancer
+  loadBalancerIP: 192.168.1.214
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+  selector:
+    app: minecraft-admin
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minecraft-rcon
+spec:
+  type: ClusterIP
+  ports:
+    - name: rcon
+      port: 25575
+      targetPort: 25575
   selector:
     app: minecraft
