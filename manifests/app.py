@@ -194,6 +194,80 @@ progress{width:100%;height:14px;accent-color:#3dd68c}
 })();
 </script>
 <section class="card">
+  <h2>Versão e tipo</h2>
+  <p class="mut">itzg · TYPE={{ server_type }} · VERSION={{ server_version }}. Troca desliga o jogo, aplica env e liga de novo. Mundo ativo não muda.</p>
+  <form method="post" action="{{ url_for('server_apply') }}" class="row">
+    <select name="type">
+      {% for t in server_types %}
+      <option value="{{ t }}" {% if t==server_type %}selected{% endif %}>{{ t }}</option>
+      {% endfor %}
+    </select>
+    <input name="version" value="{{ server_version }}" placeholder="LATEST ou 1.21.4" required>
+    <button>Aplicar tipo/versão</button>
+  </form>
+</section>
+<section class="card">
+  <h2>{{ jar_label }}</h2>
+  <p class="mut">{{ jar_hint }} Pasta <code>{{ jar_dir }}</code>. Só .jar. Vanilla não usa isso.</p>
+  <table>
+    {% for j in jars %}
+    <tr>
+      <td>{{ j.name }}</td><td>{{ j.size }}</td>
+      <td>
+        <form method="post" action="{{ url_for('jar_act') }}" class="row">
+          <input type="hidden" name="name" value="{{ j.name }}">
+          <button class="bad" name="action" value="delete" onclick="return confirm('Remover {{ j.name }}?')">apagar</button>
+        </form>
+      </td>
+    </tr>
+    {% else %}
+    <tr><td colspan="3" class="mut">nenhum jar</td></tr>
+    {% endfor %}
+  </table>
+  <form id="jar-form" method="post" action="{{ url_for('jar_upload') }}" enctype="multipart/form-data" class="row" style="margin-top:8px">
+    <input type="file" name="file" accept=".jar" required {% if not jar_enabled %}disabled{% endif %}>
+    <button id="jar-btn" type="submit" {% if not jar_enabled %}disabled{% endif %}>Enviar jar</button>
+  </form>
+  <div style="margin-top:10px">
+    <progress id="jar-bar" max="100" value="0"></progress>
+    <p id="jar-status" class="mut">Upload com barra. Depois restart do jogo pra carregar.</p>
+  </div>
+</section>
+<script>
+(function(){
+  const form = document.getElementById('jar-form');
+  if (!form) return;
+  const bar = document.getElementById('jar-bar');
+  const st = document.getElementById('jar-status');
+  const btn = document.getElementById('jar-btn');
+  form.addEventListener('submit', function(ev){
+    ev.preventDefault();
+    const fd = new FormData(form);
+    const file = fd.get('file');
+    if (!file || !file.size) { st.textContent = 'escolha um .jar'; return; }
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', form.action);
+    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+    xhr.setRequestHeader('Accept', 'application/json');
+    btn.disabled = true; bar.value = 0;
+    const fmt = n => (n/1048576).toFixed(1)+' MiB';
+    xhr.upload.onprogress = function(e){
+      const max = e.lengthComputable ? e.total : file.size;
+      bar.value = max ? Math.min(100, Math.round(e.loaded * 100 / max)) : 0;
+      st.textContent = 'enviando ' + fmt(e.loaded) + ' / ' + fmt(max);
+    };
+    xhr.onload = function(){
+      btn.disabled = false;
+      let msg = xhr.responseText || ('HTTP '+xhr.status);
+      try { const j = JSON.parse(xhr.responseText); msg = j.msg || msg; if (j.ok) { location.reload(); return; } } catch (e) {}
+      st.textContent = 'falhou ('+xhr.status+'): '+String(msg).slice(0,240);
+    };
+    xhr.onerror = function(){ btn.disabled = false; st.textContent = 'rede falhou'; };
+    xhr.send(fd);
+  });
+})();
+</script>
+<section class="card">
   <h2>Backups em /data/backups</h2>
   <table>
     {% for b in backups %}
@@ -294,9 +368,109 @@ def k8s(method: str, path: str, body: dict | None = None):
         raise RuntimeError(str(e)) from e
 
 
+SERVER_TYPES = (
+    "VANILLA",
+    "PAPER",
+    "PURPUR",
+    "SPIGOT",
+    "FABRIC",
+    "FORGE",
+    "NEOFORGE",
+    "QUILT",
+)
+MOD_TYPES = {"FABRIC", "FORGE", "NEOFORGE", "QUILT"}
+PLUGIN_TYPES = {"PAPER", "PURPUR", "SPIGOT"}
+SAFE_JAR = re.compile(r"^[A-Za-z0-9._+-]{1,180}\.jar$", re.I)
+SAFE_VER = re.compile(r"^[A-Za-z0-9._+-]{1,32}$")
+
+
+def deploy_obj() -> dict:
+    return k8s("GET", f"/apis/apps/v1/namespaces/{NS}/deployments/{DEPLOY}")
+
+
 def replicas() -> int:
-    d = k8s("GET", f"/apis/apps/v1/namespaces/{NS}/deployments/{DEPLOY}")
-    return int(d.get("spec", {}).get("replicas") or 0)
+    return int(deploy_obj().get("spec", {}).get("replicas") or 0)
+
+
+def container_env() -> dict[str, str]:
+    env = {}
+    try:
+        cs = deploy_obj().get("spec", {}).get("template", {}).get("spec", {}).get("containers") or []
+        for c in cs:
+            if c.get("name") == "minecraft":
+                for e in c.get("env") or []:
+                    if "name" in e and "value" in e:
+                        env[e["name"]] = str(e["value"])
+                break
+    except Exception:
+        pass
+    return env
+
+
+def patch_container_env(updates: dict[str, str]):
+    k8s(
+        "PATCH",
+        f"/apis/apps/v1/namespaces/{NS}/deployments/{DEPLOY}",
+        {
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "minecraft",
+                                "env": [{"name": k, "value": v} for k, v in updates.items()],
+                            }
+                        ]
+                    }
+                }
+            }
+        },
+    )
+
+
+def server_type() -> str:
+    return (container_env().get("TYPE") or "VANILLA").upper()
+
+
+def server_version() -> str:
+    return container_env().get("VERSION") or "LATEST"
+
+
+def jar_kind() -> tuple[str, Path, bool, str, str]:
+    t = server_type()
+    if t in MOD_TYPES:
+        return (
+            "mods",
+            DATA / "mods",
+            True,
+            "Mods",
+            "Fabric/Forge/NeoForge/Quilt leem /data/mods. Loader baixa na próxima subida.",
+        )
+    if t in PLUGIN_TYPES:
+        return (
+            "plugins",
+            DATA / "plugins",
+            True,
+            "Plugins",
+            "Paper/Purpur/Spigot leem /data/plugins.",
+        )
+    return (
+        "mods",
+        DATA / "mods",
+        False,
+        "Mods / plugins",
+        "Mude TYPE para FABRIC/FORGE/PAPER etc. antes de mandar jar.",
+    )
+
+
+def list_jars():
+    _kind, folder, _en, _lab, _hint = jar_kind()
+    rows = []
+    if folder.is_dir():
+        for p in sorted(folder.iterdir()):
+            if p.is_file() and p.suffix.lower() == ".jar":
+                rows.append({"name": p.name, "size": dir_size(p)})
+    return rows
 
 
 def scale(n: int):
@@ -544,6 +718,14 @@ def ctx(**extra):
         level=level_name(),
         backups=human_backups(),
         users=users_blob(),
+        server_type=server_type(),
+        server_version=server_version(),
+        server_types=SERVER_TYPES,
+        jars=list_jars(),
+        jar_dir=jar_kind()[0],
+        jar_enabled=jar_kind()[2],
+        jar_label=jar_kind()[3],
+        jar_hint=jar_kind()[4],
         **extra,
     )
 
@@ -711,6 +893,69 @@ def world_import():
     except Exception as e:
         shutil.rmtree(tmp, ignore_errors=True)
         return import_reply(False, f"import falhou: {e}", 500)
+
+
+@app.post("/server")
+@login_required
+def server_apply():
+    typ = (request.form.get("type") or "").strip().upper()
+    ver = (request.form.get("version") or "").strip()
+    if typ not in SERVER_TYPES:
+        session["msg"] = "tipo inválido"
+        return redirect(url_for("index"))
+    if not SAFE_VER.match(ver):
+        session["msg"] = "versão inválida (ex. LATEST ou 1.21.4)"
+        return redirect(url_for("index"))
+    try:
+        rcon("save-all flush")
+    except Exception:
+        pass
+    scale(0)
+    patch_container_env({"TYPE": typ, "VERSION": ver})
+    scale(1)
+    session["msg"] = f"TYPE={typ} VERSION={ver} — pod vai baixar o jar do loader"
+    return redirect(url_for("index"))
+
+
+@app.post("/jar")
+@login_required
+def jar_act():
+    name = request.form.get("name", "")
+    if not SAFE_JAR.match(name):
+        session["msg"] = "jar inválido"
+        return redirect(url_for("index"))
+    _kind, folder, enabled, _lab, _hint = jar_kind()
+    path = folder / name
+    if request.form.get("action") == "delete":
+        if path.is_file():
+            path.unlink()
+            session["msg"] = f"removido {name}"
+        else:
+            session["msg"] = "jar ausente"
+    return redirect(url_for("index"))
+
+
+@app.post("/jar/upload")
+@login_required
+def jar_upload():
+    _kind, folder, enabled, _lab, _hint = jar_kind()
+    if not enabled:
+        return import_reply(False, "ative um TYPE com mods/plugins primeiro", 400)
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return import_reply(False, "arquivo ausente", 400)
+    fname = Path(f.filename).name
+    if not SAFE_JAR.match(fname):
+        return import_reply(False, "só .jar com nome simples", 400)
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = folder / fname
+    try:
+        f.save(dest)
+        chown_mc(dest)
+        chown_mc(folder)
+        return import_reply(True, f"{fname} em {folder.name} — restart o jogo pra carregar")
+    except Exception as e:
+        return import_reply(False, f"upload falhou: {e}", 500)
 
 
 @app.post("/backup")

@@ -21,3 +21,10 @@ spec:
       selfHeal: true
     syncOptions:
       - CreateNamespace=true
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      name: minecraft
+      jqPathExpressions:
+        - .spec.replicas
+        - .spec.template.spec.containers[] | select(.name=="minecraft") | .env[] | select(.name=="LEVEL" or .name=="VERSION" or .name=="TYPE")
