@@ -120,6 +120,7 @@ progress{width:100%;height:14px;accent-color:#3dd68c}
           <button disabled>ativo</button>
           {% else %}
           <button name="action" value="activate">Ativar</button>
+          <button class="bad" name="action" value="delete" onclick="return confirm('Apagar o mundo {{ w.name }}? Irreversível.')">apagar</button>
           {% endif %}
           <button name="action" value="backup">bkp</button>
         </form>
@@ -630,6 +631,18 @@ def world_act():
         set_level(name)
         scale(1)
         session["msg"] = f"ativo={name}; os outros ficam na lista, inativos"
+    elif action == "delete":
+        if name == level_name():
+            session["msg"] = "não apaga o mundo ativo — ative outro primeiro"
+            return redirect(url_for("index"))
+        if name in SKIP_DIRS or name.startswith("."):
+            session["msg"] = "nome protegido"
+            return redirect(url_for("index"))
+        if not src.is_dir():
+            session["msg"] = "mundo ausente"
+            return redirect(url_for("index"))
+        shutil.rmtree(src)
+        session["msg"] = f"apagado {name}"
     return redirect(url_for("index"))
 
 
